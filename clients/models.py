@@ -1,0 +1,233 @@
+from django.db import models
+from django.utils.timezone import now
+from decimal import Decimal
+from django.core.validators import MinValueValidator
+# models.py
+from django.db import models, transaction
+from django.db.models import F
+from django.utils.timezone import now
+from django.core.exceptions import ValidationError
+
+from django.utils.timezone import now
+
+def current_date():
+    return now().date()
+
+class Transaction(models.Model):
+    TRANSACTION_TYPES = [
+        ('income', 'Доход'),
+        ('expense', 'Расход'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    type = models.CharField(max_length=10, choices=TRANSACTION_TYPES)
+    name = models.CharField(max_length=255)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.01'))])
+    date = models.DateField(default=now)
+
+    def __str__(self):
+        return f"{self.get_type_display()} — {self.name}: {self.amount}"
+
+
+class Category(models.Model):
+    """Категория товара"""
+    name = models.CharField(max_length=100, unique=True)
+
+    def __str__(self):
+        return self.name
+
+    class Meta:
+        verbose_name = "Категория"
+        verbose_name_plural = "Категории"
+
+
+class Stock(models.Model):
+    code = models.CharField(max_length=255)  # ← увеличил длину для хранения нескольких кодов
+    name = models.CharField(max_length=255)
+    price = models.DecimalField(max_digits=10, decimal_places=2)
+    price_seller = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    quantity = models.DecimalField(max_digits=10, decimal_places=2)
+    fixed_quantity = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        editable=True,
+        null=True,
+        verbose_name="Получено изначально"
+    )
+    unit = models.CharField(max_length=50)
+    date_added = models.DateField(default=current_date)
+    category = models.ForeignKey(
+        'Category',
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='stocks',
+        verbose_name="Категория"
+    )
+
+    def save(self, *args, **kwargs):
+        if self.pk is None:
+            self.fixed_quantity = self.quantity
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.code} — {self.name}"
+
+    class Meta:
+        verbose_name = "Склад"
+        verbose_name_plural = "Товары на складе"
+
+
+class SaleHistory(models.Model):
+    payment_type = models.CharField(
+        max_length=50,
+        choices=[('cash', 'Наличные'), ('card', 'Карта')],
+        verbose_name="Тип оплаты"
+    )
+    total = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Итого")
+    date = models.DateTimeField(default=now, verbose_name="Дата продажи")
+
+    def __str__(self):
+        return f"Продажа на {self.total} сом — {self.date.strftime('%d.%m.%Y %H:%M')}"
+
+    class Meta:
+        verbose_name = "Продажа"
+        verbose_name_plural = "Продажи"
+
+
+class SaleItem(models.Model):
+    sale = models.ForeignKey(SaleHistory, related_name="items", on_delete=models.CASCADE)
+    code = models.CharField(max_length=100, verbose_name="Код товара")
+    name = models.CharField(max_length=255, verbose_name="Наименование")
+    price = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Цена")
+    quantity = models.PositiveIntegerField(verbose_name="Количество")
+    total = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Сумма")
+
+    def __str__(self):
+        return f"{self.name} x{self.quantity}"
+
+
+class StockMovement(models.Model):
+    MOVEMENT_TYPES = [
+        ('in', 'Приход'),
+        ('sale', 'Продажа'),
+        ('return', 'Возврат'),
+        ('adjust', 'Коррекция'),
+    ]
+
+    stock = models.ForeignKey(Stock, on_delete=models.CASCADE, related_name='movements')
+    movement_type = models.CharField(max_length=10, choices=MOVEMENT_TYPES)
+    quantity = models.DecimalField(max_digits=10, decimal_places=2)
+    comment = models.CharField(max_length=255, blank=True, null=True)
+    date = models.DateTimeField(default=now)
+
+    sale = models.ForeignKey(
+        SaleHistory,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='stock_movements'
+    )
+
+    def __str__(self):
+        return f"{self.get_movement_type_display()} {self.quantity} {self.stock.unit} — {self.stock.name}"
+
+    class Meta:
+        verbose_name = "Движение по складу"
+        verbose_name_plural = "Движения по складу"
+
+
+
+class ReturnItem(models.Model):
+    BRANCH_CHOICES = [
+        ('Сокулук', 'Сокулук'),
+        ('Беловодское', 'Беловодское'),
+    ]
+
+    sale_item = models.ForeignKey(
+        'SaleItem',
+        on_delete=models.CASCADE,
+        related_name='return_records'
+    )
+    quantity = models.PositiveIntegerField()
+    reason = models.CharField(max_length=255, blank=True, null=True)
+    date = models.DateTimeField(default=now)
+
+    branch = models.CharField(
+        max_length=100,
+        choices=BRANCH_CHOICES,
+        verbose_name='Филиал'
+    )
+
+    def __str__(self):
+        return f"Возврат {self.quantity} × {self.sale_item.name} ({self.branch})"
+
+    class Meta:
+        verbose_name = "Возврат позиции"
+        verbose_name_plural = "Возвраты позиций"
+        
+class CashSession(models.Model):
+    opened_at   = models.DateTimeField(default=now, editable=False)
+    closed_at   = models.DateTimeField(null=True, blank=True)
+    opening_sum = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    closing_sum = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+
+    # ── удобные свойства ────────────────────────────────
+    @property
+    def is_open(self):
+        return self.closed_at is None
+
+    def clean(self):
+        # запрет на одновременные открытые смены
+        if self.is_open and CashSession.objects.filter(closed_at__isnull=True).exclude(pk=self.pk).exists():
+            raise ValidationError('Уже есть открытая кассовая смена')
+
+    # ── атомичное закрытие смены ────────────────────────
+    def close(self, closing_sum: float):
+        if not self.is_open:
+            raise ValidationError('Смена уже закрыта')
+        with transaction.atomic():
+            self.closing_sum = closing_sum
+            self.closed_at   = now()
+            self.full_clean()
+            self.save()
+
+    def __str__(self):
+        state = 'Открыта' if self.is_open else 'Закрыта'
+        return f'{state} {self.opened_at:%d.%m %H:%M}'
+
+    class Meta:
+        ordering = ['-opened_at']
+        verbose_name = 'Кассовая смена'
+        verbose_name_plural = 'Кассовые смены'
+        
+        
+class DispatchHistory(models.Model):
+    recipient = models.CharField(max_length=255, verbose_name="Получатель")  # Можно оставить пустым, если не нужно
+    comment = models.TextField(blank=True, null=True, verbose_name="Комментарий")
+    total = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Итого", default=0)
+    date = models.DateTimeField(default=now, verbose_name="Дата и время отправки")
+
+    def __str__(self):
+        return f"Отправка на {self.total} сом — {self.date.strftime('%d.%m.%Y %H:%M')}"
+
+    class Meta:
+        verbose_name = "Отправка"
+        verbose_name_plural = "История отправок"
+
+
+
+class DispatchItem(models.Model):
+    dispatch = models.ForeignKey(DispatchHistory, related_name="items", on_delete=models.CASCADE)
+    stock = models.ForeignKey(Stock, on_delete=models.SET_NULL, null=True, verbose_name="Товар")
+    code = models.CharField(max_length=100, verbose_name="Код товара")
+    name = models.CharField(max_length=255, verbose_name="Наименование")
+    quantity = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Количество")
+    price = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Цена")
+    total = models.DecimalField(max_digits=10, decimal_places=2, verbose_name="Сумма")
+
+    def __str__(self):
+        return f"{self.name} × {self.quantity} шт"
+
+    class Meta:
+        verbose_name = "Отправленный товар"
+        verbose_name_plural = "Отправленные товары"
